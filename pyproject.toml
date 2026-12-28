@@ -1,0 +1,43 @@
+[project]
+name = "albuminator"
+version = "0.1.0"
+description = "Join an album's Clone Hero charts into one full album chart, in sync with its audio."
+readme = "README.md"
+requires-python = ">=3.13"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Bryan Burrowes" }]
+dependencies = [
+    "chartography>=0.1.2",
+    "numpy>=2.2",
+    "soundfile>=0.13",
+]
+
+[project.scripts]
+albuminator = "albuminator.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["mypy>=1.11", "pytest>=8", "pytest-xdist>=3.6", "ruff>=0.6"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.mypy]
+strict = true
+python_version = "3.13"
+files = ["src"]
+
+[[tool.mypy.overrides]]
+module = ["soundfile"]
+ignore_missing_imports = true
+
+[tool.ruff]
+line-length = 100
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "UP"]

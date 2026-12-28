@@ -1,0 +1,16 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+*.egg-info
+.venv
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Test albums: other people's music, so never committed.
+/test-albums/
+/My Chemical Romance*/
+/The Mars Volta*/
+/output/
