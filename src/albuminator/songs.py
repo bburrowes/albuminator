@@ -47,6 +47,8 @@ _FULL_ALBUM: Final = re.compile(
 _SECTION: Final = re.compile(r'"?\[?(?:section|prc)[ _](.*?)\]?"?\s*')
 # Events about a whole song. In the middle of an album, "end" could stop the game there.
 _WHOLE_SONG: Final = re.compile(r'"?\[?(?:end|music_start|music_end)\]?"?\s*')
+_LYRIC: Final = re.compile(r'"?\[?lyric\b.*')
+_PHRASE: Final = re.compile(r'"?\[?phrase_(start|end)\]?"?\s*')
 _NUMBER: Final = re.compile(r"\s*(\d+)")
 
 
@@ -60,6 +62,17 @@ def section_name(event: ChartEvent) -> str | None:
         return None
     match = _SECTION.fullmatch(event.value)
     return match[1].strip() if match else None
+
+
+def phrase_marker(event: ChartEvent) -> str | None:
+    """``start`` or ``end`` for an event that starts or ends a phrase of lyrics."""
+    match = _PHRASE.fullmatch(event.value) if event.kind == "E" else None
+    return match[1] if match else None
+
+
+def is_silent(event: ChartEvent) -> bool:
+    """Whether an event marks nothing that is heard: a section or a phrase, not a lyric."""
+    return event.section == "Events" and event.kind == "E" and not _LYRIC.match(event.value)
 
 
 @dataclass(frozen=True)
@@ -133,6 +146,12 @@ class Chart:
             for event in section
         )
         return tuple(sorted(events, key=lambda event: event.tick))
+
+    @cached_property
+    def first_heard(self) -> int:
+        """Tick of the first note or lyric, before which the audio can be cut."""
+        ticks = (event.tick for event in self.played if not is_silent(event))
+        return next(ticks, self.played[-1].tick)
 
 
 def event_length(event: ChartEvent) -> int:

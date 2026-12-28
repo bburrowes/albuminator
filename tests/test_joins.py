@@ -57,7 +57,8 @@ def test_every_measure_is_complete(seed: int) -> None:
             free = Freedom(0.0, 0.5) if rng.random() < 0.5 else Freedom()
             beats = rng.choice((None, None, None, 4.0, 2.5))
             before = placed[-1].block if placed else None
-            join = solve(before, block, free, beats=beats if number else None)
+            prefer = rng.choice((None, "before", "after"))
+            join = solve(before, block, free, beats=beats if number else None, prefer=prefer)
             if join is None:  # No room at all.
                 join = solve(before, block, Freedom(0.0, 3.0))
             assert join is not None
@@ -157,3 +158,22 @@ def test_beats_left_over_make_no_measure_of_one_beat(signature: str, before: str
         assert found[0][0] == 0 and not incomplete_bars([*found, (beats * RES, "4")], RES)
         assert all(ticks_per_bar(value, RES) >= 2 * RES for _, value in found)
         assert len(found) <= 3
+
+
+def test_a_preferred_tempo_map_runs_up_to_the_first_note() -> None:
+    """The next song has lyrics at 76 BPM, then its notes start at 236."""
+    a = steady(116, {0: "4"}, 0, 14)
+    sync = [ChartEvent("SyncTrack", at, "B", bpm) for at, bpm in ((0, "76000"), (768, "236000"))]
+    lyrics = (ChartEvent("Events", 498, "E", '"lyric The"'),)
+    b = Chart(
+        RES, {**steady(236, {0: "4"}, 4, 30).sections, "SyncTrack": (*sync,), "Events": lyrics}
+    )
+    first = Block(a, 0.0, 9.44, 0.0, 0, 14 * RES)
+    heard = b.tempo_map.tick_to_seconds(498)
+    second = Block(b, 9.488 - heard, 30.0, heard - 0.045, 498, 30 * RES)
+    before = solve(first, second, silence=0.0, prefer="before")
+    after = solve(first, second, silence=0.0, prefer="after")
+    assert before is not None and after is not None
+    assert (before.enter, before.ticks) == (768, 5 * RES)  # Not a lone beat at 76 first.
+    assert abs(before.bpm / 116 - 1) < 0.15
+    assert after.enter == 498 and abs(after.bpm / 76 - 1) < 0.15

@@ -22,7 +22,7 @@ from albuminator.seams import (
     plain_signature,
     ticks_per_bar,
 )
-from albuminator.songs import AlbumError, Chart, Song, event_length, section_name
+from albuminator.songs import AlbumError, Chart, Song, event_length, phrase_marker, section_name
 
 _CLIP_REPORTED: Final = 0.02  # Seconds. Clipping less than this cannot be noticed.
 _SYNC_ORDER: Final = {"TS": 0, "A": 1, "B": 2}
@@ -138,7 +138,8 @@ def merge(
         {name: tuple(sorted(found, key=lambda e: e.tick)) for name, found in sections.items()},
     )
     errors = [
-        tempo_map.tick_to_seconds(item.block.first + shift) - item.block.time(item.block.first)
+        tempo_map.tick_to_seconds(max(item.block.first, item.join.enter) + shift)
+        - item.block.time(max(item.block.first, item.join.enter))
         for item, shift in zip(placed, shifts, strict=True)
     ]
     own = {
@@ -251,6 +252,14 @@ def _own_tempos(
     return found
 
 
+def _early(block: Block) -> list[ChartEvent]:
+    """What is marked before a song is first heard: its last section, and an open phrase."""
+    before = [e for e in block.chart.sections.get("Events", ()) if e.tick < block.first]
+    sections = [e for e in before if section_name(e) is not None][-1:]
+    phrases = [e for e in before if phrase_marker(e)][-1:]
+    return sections + [e for e in phrases if phrase_marker(e) == "start"]
+
+
 def _add_events(
     sections: dict[str, list[ChartEvent]],
     item: Placed,
@@ -261,11 +270,22 @@ def _add_events(
     """Add a block's events, cutting short those that outlast its audio."""
     block = item.block
     leave = following.join.leave if following else None
-    names = [e for e in block.chart.sections.get("Events", ()) if section_name(e) is not None]
+    early = _early(block) if item.begins else []
+    # They are moved to where the song is first heard.
+    first = tempo_map.seconds_to_tick(block.time(block.first))
+    if block.first >= item.join.enter:
+        first = block.first + shift
+    heard = tempo_map.seconds_to_tick(max(block.time(0) + block.entry * block.speed, 0.0))
+    opening = min(heard, first)
+    names = [
+        e
+        for e in block.chart.sections.get("Events", ())
+        if section_name(e) is not None and (e.tick >= block.first or e in early)
+    ]
     first_name = names[0] if names and item.begins else None
     if item.begins and first_name is None:
         sections["Events"].append(
-            ChartEvent("Events", block.first + shift, "E", f'"section <b>{item.song.name}</b>"')
+            ChartEvent("Events", first, "E", f'"section <b>{item.song.name}</b>"')
         )
     count, most = 0, 0.0
     for section, events in block.chart.sections.items():
@@ -273,9 +293,13 @@ def _add_events(
             continue
         out = sections.setdefault(section, [])
         for event in events:
-            if not block.first <= event.tick <= block.last:
+            moves = section == "Events" and event in early
+            if not moves and not block.first <= event.tick <= block.last:
                 continue
-            tick = event.tick + shift
+            tick = opening if moves else event.tick + shift
+            if not moves and event.tick < item.join.enter:
+                # So is a lyric before its song's tempo map takes over.
+                tick = tempo_map.seconds_to_tick(block.time(event.tick))
             if leave is not None and following and event.tick > leave:
                 # A lyric in the stretch between two songs is placed by time.
                 limit = following.block.time(following.block.first)

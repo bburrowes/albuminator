@@ -143,7 +143,7 @@ def transition(analysis: Analysis, row: int, around: float = 6.0) -> Transition 
         length = sound.duration(files)
         low, high = max(start - origin, 0.0), min(stop - origin, length)
         ends = block.time(block.last_played) - origin if block else 0.0
-        starts = block.time(block.first) - origin if block else length
+        starts = block.time(block.chart.first_heard) - origin if block else length
         return Lane(
             shown.name,
             shown.key,
@@ -195,7 +195,7 @@ def transition(analysis: Analysis, row: int, around: float = 6.0) -> Transition 
         if join.ticks:
             res = b.chart.resolution
             begin, end = a.time(join.leave), b.time(join.enter)
-            first = b.time(b.first)
+            first = b.time(b.first_played)  # Lyrics before it can be placed by time.
             low_tick = -(-a.last // res)
             ticks = {join.leave, a.last}
             tick = low_tick * res
@@ -207,8 +207,8 @@ def transition(analysis: Analysis, row: int, around: float = 6.0) -> Transition 
                 begin,
                 tuple((a.time(t), t / res) for t in sorted(ticks) if a.time(t) < end),
             )
-            ticks = {join.enter, b.first}
-            tick = b.first // res * res
+            ticks = {join.enter, b.first, b.first_played}
+            tick = b.first_played // res * res
             while tick >= 0 and b.time(tick) > max(begin, start):
                 ticks.add(tick)
                 tick -= res

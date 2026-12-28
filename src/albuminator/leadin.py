@@ -32,7 +32,12 @@ class LeadIn:
     cut: float
 
 
-def find_lead_in(audio: Samples, first_event: float | None, half_beats: Sequence[float]) -> LeadIn:
+def find_lead_in(
+    audio: Samples,
+    first_event: float | None,
+    half_beats: Sequence[float],
+    first_heard: float | None = None,
+) -> LeadIn:
     """Work out how a song starts.
 
     Click sounds differ between charters, so clicks are known by where they
@@ -42,15 +47,19 @@ def find_lead_in(audio: Samples, first_event: float | None, half_beats: Sequence
         audio: The start of the song, from ``audio.look``, past the first event.
         first_event: Seconds to the first note, section or lyric.
         half_beats: Times of every beat and half beat up to it.
+        first_heard: Seconds to the first note or lyric, if a section comes before it.
+            Silence can be cut up to there.
     """
+    if first_heard is None:
+        first_heard = first_event
     loud = peaks(audio)
     sounding = np.flatnonzero(loud > QUIET)
     if not len(sounding):
-        return LeadIn("silence", first_event or 0.0)
+        return LeadIn("silence", first_heard or 0.0)
     limit = first_event if first_event is not None else len(audio) / LOOK
     first = sounding[0] / 100
     if first >= _SHORTEST_SILENCE:
-        return LeadIn("silence", float(min(first, limit)))
+        return LeadIn("silence", float(min(first, limit if first_heard is None else first_heard)))
     if first_event is None or first_event <= 0.3:
         return LeadIn("music", 0.0)
 

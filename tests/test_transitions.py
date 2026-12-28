@@ -314,3 +314,92 @@ def test_nothing_is_kept_in_the_album_folder_if_not_wanted(three: Path) -> None:
     assert not (three / "albuminator.json").exists()
     assert analyze(three).output != made
     assert analyze(three, made_before=made.name).output == made
+
+
+# --- What is marked before a song is heard
+
+
+def said(analysis: Analysis, near: int = 1) -> dict[str, float]:
+    """Every event's time after the start of a song, up to its first notes."""
+    assert analysis.merged is not None
+    chart = analysis.merged.chart
+    start = analysis.clips[near].at / analysis.rate
+    times = {
+        e.value.strip('"'): chart.tempo_map.tick_to_seconds(e.tick)
+        for e in chart.sections["Events"]
+    }
+    return {value: time - start for value, time in times.items() if time > start - 0.5}
+
+
+@pytest.fixture
+def sung(album: Path, make_song: SongMaker) -> Path:
+    """A song that runs into one whose lyrics start with its sound, after some silence."""
+    whole = music(14, 1)
+    make_song(1, whole[: 6 * 44100], beats=range(4, 9), bpm=120)
+    events = [
+        '0 = E "section Start"',
+        '720 = E "phrase_start"',  # At 1.875 s.
+        '800 = E "lyric One"',  # At 2.083 s.
+        '960 = E "lyric two"',
+        '1040 = E "phrase_end"',
+        '1536 = E "section Verse"',  # At 4 s.
+    ]
+    make_song(
+        2, np.concatenate([silence(2), whole[6 * 44100 :]]), beats=range(8, 16), events=events
+    )
+    return album
+
+
+def test_silence_is_cut_past_what_makes_no_sound(sung: Path) -> None:
+    analysis = plan(sung)
+    assert not analysis.problems
+    assert analysis.rows[1].cut == pytest.approx(2, abs=0.011)
+    assert gap(analysis) == 0
+    cut = analysis.rows[1].cut
+    found = said(analysis)
+    assert found["phrase_start"] == pytest.approx(0, abs=0.003)
+    assert found["section <b>Song 2</b> - Start"] == pytest.approx(0, abs=0.003)
+    for value, tick in (("lyric One", 800), ("lyric two", 960), ("phrase_end", 1040)):
+        assert found[value] == pytest.approx(tick / 384 - cut, abs=0.003)
+
+
+def test_cut_by_hand_stops_at_the_first_lyric(sung: Path) -> None:
+    shown = transition(plan(sung), 1)
+    assert shown is not None and shown.after is not None
+    limit = shown.after.latest
+    assert not plan(sung, two=Adjustment(cut=limit - 0.001)).problems
+    assert (
+        "after its first note or lyric" in plan(sung, two=Adjustment(cut=limit + 0.01)).problems[0]
+    )
+
+
+# --- Whose tempo map is followed
+
+
+def test_either_songs_tempo_map_can_be_followed(sung: Path) -> None:
+    chart = sung / "02. Song 2" / "notes.chart"
+    chart.write_text(chart.read_text().replace("0 = B 120000", "0 = B 90000\n  1536 = B 120000"))
+    found = {}
+    for tempo in ("before", "after", None):
+        analysis = plan(sung, two=Adjustment(tempo=tempo))  # type: ignore[arg-type]
+        assert not analysis.problems and analysis.merged is not None
+        assert not analysis.merged.incomplete
+        assert max(map(abs, analysis.merged.errors)) < 1e-5
+        row = analysis.rows[1]
+        assert row.join is not None and row.tempos is not None
+        found[tempo] = row.join, row.tempos[1], said(analysis)
+    before, after = found["before"], found["after"]
+    assert before[0].enter > 800 >= after[0].enter  # Past the first lyric, or not.
+    assert abs(before[1] / 120 - 1) < abs(after[1] / 120 - 1)
+    # Lyrics stay where they are heard, whichever it is.
+    for value in ("lyric One", "lyric two", "phrase_end", "section <b>Song 2</b> - Start"):
+        assert before[2][value] == pytest.approx(after[2][value], abs=0.004)
+
+
+def test_the_tempo_choice_is_saved_and_checked(three: Path) -> None:
+    wanted = Adjustments({"02. Song 2": Adjustment(tempo="before")})
+    save_adjustments(three, wanted)
+    assert load_adjustments(three) == wanted
+    (three / "albuminator.json").write_text('{"songs": {"02. Song 2": {"tempo": "both"}}}')
+    with pytest.raises(AlbumError, match="tempo of"):
+        load_adjustments(three)

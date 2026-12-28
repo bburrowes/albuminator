@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import cached_property
 from itertools import product
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 import numpy as np
 
@@ -29,7 +29,11 @@ _ODD_BAR_COST: Final = 0.8  # For a stretch that is not whole bars of B's time s
 _LONE_BEAT_COST: Final = 1.5  # For a bar of a single beat.
 _SHORTEST: Final = 0.02  # Seconds. A shorter stretch cannot be given a tempo.
 
+_FAR_COST: Final = 10.0  # For a tempo twice that of the song whose tempo map is preferred.
+_LATE_COST: Final = 1.0  # For each second that the other song's tempo map is used instead.
+
 Floats = np.ndarray[Any, np.dtype[np.float64]]
+Side = Literal["before", "after"]  # The song before a transition, or the one after it.
 
 
 def ticks_per_bar(signature: str, resolution: int) -> Fraction:
@@ -93,6 +97,18 @@ class Block:
                 if self.first <= e.tick <= self.last and (e.kind != "E" or section_name(e))
             ),
             default=self.last,
+        )
+
+    @cached_property
+    def first_played(self) -> int:
+        """First tick with a note, phrase or section, leaving out lyrics before them."""
+        return next(
+            (
+                e.tick
+                for e in self.chart.played
+                if self.first <= e.tick <= self.last and (e.kind != "E" or section_name(e))
+            ),
+            self.first,
         )
 
     def tempo_at(self, tick: int) -> float:
@@ -218,7 +234,7 @@ def _starts(a: Block, before: float) -> list[tuple[int, float]]:
     return sorted(found.items())
 
 
-def _entries(b: Block, limit: int = 24) -> list[tuple[int, float]]:
+def _entries(b: Block, prefer: Side | None = None, limit: int = 24) -> list[tuple[int, float]]:
     """Ticks where B's tempo map could take over, each with what that costs."""
     res = b.chart.resolution
     seconds = b.chart.tempo_map.tick_to_seconds
@@ -236,6 +252,11 @@ def _entries(b: Block, limit: int = 24) -> list[tuple[int, float]]:
     barline = b.first - b.beats_into_bar(b.first) * res
     if barline.denominator == 1 and barline >= 0:
         found.setdefault(int(barline), 0.1)
+    if prefer == "before":  # As late as possible.
+        beats = range(b.first // res * res, max(tick, b.first - limit * res) - 1, -res)
+        found = {t: _LATE_COST * (seconds(b.first) - seconds(t)) for t in {*found, *beats}}
+    elif prefer == "after":
+        found = {t: _LATE_COST * max(seconds(t) - b.entry, 0.0) for t in found}
     return sorted(found.items())
 
 
@@ -302,6 +323,7 @@ def solve(
     beats: float | None = None,
     leave: int | None = None,
     enter: int | None = None,
+    prefer: Side | None = None,
 ) -> Join | None:
     """Find the cleanest join between two songs.
 
@@ -314,17 +336,24 @@ def solve(
         beats: Beats in the stretch, set by hand.
         leave: A's tick where its tempo map stops, set by hand.
         enter: B's tick where its tempo map takes over, set by hand.
+        prefer: Whose tempo map to follow where either could be. The other one's lyrics
+            in that stretch are then placed by time. By default, the cleanest join wins.
 
     Returns:
         The best join, or ``None`` if the songs' events overlap in time.
     """
     fixed = (leave if a is not None else None, enter if a is not None else None)
-    best = _solve(a, b, freedom, silence, beats, *fixed)
-    if a is not None and (best is None or best.review) and a.last_played < a.last:
+    if a is None:
+        prefer = None
+    elif prefer == "before" or enter is not None and enter > b.first:
+        b = replace(b, first=b.first_played)
+    best = _solve(a, b, freedom, silence, beats, *fixed, prefer)
+    poor = best is None or best.review or prefer == "after"
+    if a is not None and poor and a.last_played < a.last:
         # Lyrics often end right where the audio does. They can be placed by
         # time, so the stretch may start before them if that is much cleaner.
         early = replace(a, last=a.last_played)
-        other = _solve(early, b, freedom, silence, beats, *fixed)
+        other = _solve(early, b, freedom, silence, beats, *fixed, prefer)
         if other is not None and (best is None or other.cost < best.cost):
             return other
     return best
@@ -338,6 +367,7 @@ def _solve(
     beats: float | None,
     leave_at: int | None = None,
     enter_at: int | None = None,
+    prefer: Side | None = None,
 ) -> Join | None:
     res = b.chart.resolution
     if silence is not None:
@@ -353,7 +383,7 @@ def _solve(
     starts = _starts(a, latest) if a else [(0, 0.0)]
     if a and leave_at is not None:
         starts = [(max(leave_at, a.last), 0.0)]
-    entries = _entries(b) if enter_at is None else [(min(max(enter_at, 0), b.first), 0.0)]
+    entries = _entries(b, prefer) if enter_at is None else [(min(max(enter_at, 0), b.first), 0.0)]
     best: Join | None = None
     for leave, leave_cost in starts:
         begin = a.time(leave) if a else 0.0
@@ -385,12 +415,14 @@ def _solve(
                 grids = [(res, part)]
                 if beats is None and not offbeat:
                     grids += [(bar, x - until) for x in {ahead, 0} if (x - until - part) % res == 0]
-                for guess, (step, rest) in product(guesses, grids):
+                # The nearest number of them, or those on either side if one song has priority.
+                roundings: tuple[Any, ...] = (np.round,) if prefer is None else (np.floor, np.ceil)
+                for guess, (step, rest), rounded in product(guesses, grids, roundings):
                     if beats is not None:
                         wanted = np.full(len(shifts), beats * res)
                     else:
                         wanted = safe * guess / 60 * res
-                    ticks = (np.round((wanted - rest) / step) * step + rest).astype(np.int64)
+                    ticks = (rounded((wanted - rest) / step) * step + rest).astype(np.int64)
                     good = allowed & (ticks > 0)
                     if complete:
                         good &= ticks + until >= ahead
@@ -400,7 +432,10 @@ def _solve(
                     change = np.maximum(np.maximum(low / bpm - 1, bpm / high - 1), 0.0)
                     near = np.minimum(np.abs(bpm / tempo_a - 1), np.abs(bpm / tempo_b - 1))
                     cost = np.where(change <= SMALL, change / SMALL, 2 + change * 40)
-                    cost = cost + near * 2 + np.abs(bpm / tempo_a - 1) * 0.02
+                    if prefer is not None:
+                        near = np.abs(bpm / (tempo_a if prefer == "before" else tempo_b) - 1)
+                    weight = 2 if prefer is None else _FAR_COST
+                    cost = cost + near * weight + np.abs(bpm / tempo_a - 1) * 0.02
                     beat = 60 / tempo_a
                     if freedom.easy:
                         cost += _SILENCE_COST * (shifts - shifts[0])

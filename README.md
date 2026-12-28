@@ -32,10 +32,12 @@ uv run albuminator "D:/Artist - Album" --audio album.flac # find the songs in yo
 ## What it does
 
 - **Lead-ins**: the first song keeps its own. The others are trimmed, whether they are clicks
-  or silence. A start that is unclear is left alone and marked for review.
+  or silence, up to their first note or lyric: a section or lyric phrase marked before that moves
+  to where the song starts. A start that is unclear is left alone and marked for review.
 - **Transitions**: only the stretch between one song's last event and the next one's first is
   changed. It gets one steady tempo, close to the two songs', and a whole number of beats. A
-  song that has to start off the beat does. A tempo outside the two songs' by more than 8% is
+  song that has to start off the beat does. Set `tempo` to say which song's tempo map to follow
+  where either could be. A tempo outside the two songs' by more than 8% is
   marked for review.
 - **Silence**: songs that run straight into each other stay that way. All others get at least a
   second of silence between them, and up to about 2.5 more if that keeps the tempo map clean.
@@ -112,6 +114,7 @@ For a song:
 | `fade_in`, `fade_out` | Seconds it fades over |
 | `beats` | Beats between the song before and this one |
 | `leave`, `enter` | Beats of its own chart where its tempo map stops, and where it takes over |
+| `tempo` | Whose tempo map to follow between the two songs: `"before"` or `"after"`, its own |
 | `start` | Where its own audio starts in the album's audio |
 | `audio`, `offset` | A file to use in place of its own audio, and where that audio starts in it |
 | `skip` | Whether to leave it out. `false` includes what is left out by default |

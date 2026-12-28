@@ -34,8 +34,17 @@ from albuminator.merge import (
     merge,
     with_changes,
 )
-from albuminator.seams import Block, Freedom, Join, solve
-from albuminator.songs import ADJUSTMENTS_FILE, MADE, Album, AlbumError, Chart, Song, read_album
+from albuminator.seams import Block, Freedom, Join, Side, solve
+from albuminator.songs import (
+    ADJUSTMENTS_FILE,
+    MADE,
+    Album,
+    AlbumError,
+    Chart,
+    Song,
+    phrase_marker,
+    read_album,
+)
 from albuminator.tracks import match_songs, with_files
 
 GAP: Final = 1.0  # Least seconds of silence between songs that do not run into each other.
@@ -96,6 +105,8 @@ class Adjustment:
         fade_out: Seconds it fades out over.
         leave: Beat of its chart where its tempo map hands over to the next song's.
         enter: Beat of its chart where its tempo map takes over from the song before.
+        tempo: Whose tempo map to follow where either could be in the transition into it:
+            that of the song ``before``, or this one's, the one ``after``.
         approved: Whether a person has checked the transition into it.
     """
 
@@ -114,6 +125,7 @@ class Adjustment:
     fade_out: float | None = None
     leave: float | None = None
     enter: float | None = None
+    tempo: Side | None = None
     approved: bool = False
 
 
@@ -267,6 +279,8 @@ def load_adjustments(folder: Path) -> Adjustments:
     for key, value in songs.items():
         if value.audio is not None and not isinstance(value.audio, str):
             raise AlbumError(f"{path}: audio of {key} must be the path of a file.")
+        if value.tempo not in (None, "before", "after"):
+            raise AlbumError(f'{path}: tempo of {key} must be "before" or "after".')
         for name in _NUMBERS:
             number = getattr(value, name)
             if number is not None and (
@@ -519,14 +533,19 @@ def _listen(take: _Take) -> _Heard:
     song = take.song
     files = list(song.audio.values())
     seconds = sound.duration(files)
-    first = None
+    first = heard = None
     beats: list[float] = []
     if song.chart:
-        tick = song.chart.played[0].tick
-        first = max(take.time(song.chart.tempo_map.tick_to_seconds(tick)), 0.0)
+        # A phrase of lyrics can be marked long before it is sung, even during a count-in.
+        played = song.chart.played
+        tick = next((e.tick for e in played if not phrase_marker(e)), song.chart.first_heard)
+        first, heard = (
+            max(take.time(song.chart.tempo_map.tick_to_seconds(t)), 0.0)
+            for t in (tick, song.chart.first_heard)
+        )
         beats = [take.time(t) for t in _half_beats(song.chart, tick)]
-    opening = sound.look(files, 0.0, min(max(first or 0.0, 8.0), 60.0) + 4.0)
-    lead_in = find_lead_in(opening, first, beats)
+    opening = sound.look(files, 0.0, min(max(heard or 0.0, 8.0), 60.0) + 4.0)
+    lead_in = find_lead_in(opening, first, beats, heard)
     if take.file is not None and take.own_cut > 0 and take.time(-song.delay + take.own_cut) < 0.1:
         lead_in = LeadIn("music", 0.0)  # Given without the count-in that its own has.
     from_ = max(seconds - _TAIL, 0.0)
@@ -643,7 +662,13 @@ def _song_blocks(
         entry: Seconds into the song's own audio where it is first heard.
     """
     found = []
-    ticks = sorted({event.tick for event in chart.played})
+    # Sections and phrases marked before the audio is first heard do not hold it back.
+    start_tick = chart.first_heard
+    for event in chart.played:
+        if chart.tempo_map.tick_to_seconds(event.tick) + song.delay >= entry - 1e-6:
+            start_tick = min(start_tick, event.tick)
+            break
+    ticks = sorted({event.tick for event in chart.played if event.tick >= start_tick})
     times = [chart.tempo_map.tick_to_seconds(tick) + song.delay for tick in ticks]
     for k, (start, stop, origin, speed) in enumerate(pieces):
         inside = [
@@ -736,9 +761,9 @@ def _join_songs(
         if wanted.cut is not None:
             lead_in = LeadIn("set by hand", max(wanted.cut, 0.0))
             if song.chart:
-                first = take.time(song.chart.tempo_map.tick_to_seconds(song.chart.played[0].tick))
+                first = take.time(song.chart.tempo_map.tick_to_seconds(song.chart.first_heard))
                 if lead_in.cut > first:
-                    plan.problems.append(f"{song.name}: the cut is after its first note or event.")
+                    plan.problems.append(f"{song.name}: the cut is after its first note or lyric.")
                     lead_in = LeadIn("set by hand", max(first, 0.0))
         elif i == 0 or settings.keep_lead_ins:
             lead_in = LeadIn(lead_in.kind, 0.0)
@@ -811,7 +836,15 @@ def _join_songs(
                 freedom = Freedom()
                 if i and not run_on and not lap:
                     freedom = Freedom(-least, least + min(max(4 * beat, 1.0), _GAP_ROOM), True)
-                choose = partial(solve, last, block, beats=wanted.beats, leave=leave, enter=enter)
+                choose = partial(
+                    solve,
+                    last,
+                    block,
+                    beats=wanted.beats,
+                    leave=leave,
+                    enter=enter,
+                    prefer=wanted.tempo,
+                )
                 join = choose(freedom, silence=wanted.silence)
                 poor = join is None or join.review
                 if poor and wanted.silence is None and last is not None:
@@ -1103,6 +1136,7 @@ def _use_album_audio(
             beats=wanted.beats if begins_song else None,
             leave=leave,
             enter=enter,
+            prefer=wanted.tempo if begins_song else None,
         )
         if join is None:
             plan.problems.append(
