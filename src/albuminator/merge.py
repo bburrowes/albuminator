@@ -6,12 +6,22 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from fractions import Fraction
 from typing import Final
 
 from chartography.edit import ChartEvent
 from chartography.model import TempoChange, TempoMap
 
-from albuminator.seams import SMALL, Block, Join, fill, fill_bars, incomplete_bars, ticks_per_bar
+from albuminator.seams import (
+    SMALL,
+    Block,
+    Join,
+    fill,
+    fill_bars,
+    incomplete_bars,
+    plain_signature,
+    ticks_per_bar,
+)
 from albuminator.songs import AlbumError, Chart, Song, event_length, section_name
 
 _CLIP_REPORTED: Final = 0.02  # Seconds. Clipping less than this cannot be noticed.
@@ -154,22 +164,22 @@ def _bars_between(
 ) -> None:
     """Fill the stretch between two songs with complete bars, up to B's first barline.
 
-    A bar also starts wherever the tempo changes noticeably, if whole beats allow it.
+    They have the time signature that B starts with, as far as they fit. A bar also starts
+    wherever the tempo changes noticeably, if whole beats allow it.
     """
     bar = block.bar_from(join.enter)
     signature, target = block.signature_at(bar), bar + shift
-    if before is None:
-        now = signature
-        barline = following = 0
-        changes: list[tuple[int, float, float]] = []
-    else:
+    fitting = block.opening_signature(bar)
+    changes = [(join.enter + shift, join.bpm or 1, block.tempo_at(join.enter))]
+    start = barline = following = length = 0
+    now = ""
+    if before is not None:
         start = max(tick for tick in signatures if tick <= leave)
         now = signatures[start]
-        length = ticks_per_bar(now, resolution)
-        barline = int(leave - (leave - start) % length)
-        following = leave if barline == leave else int(barline + length)
-        changes = [(leave, before.tempo_at(max(join.leave - 1, 0)), join.bpm)]
-    changes.append((join.enter + shift, join.bpm or 1, block.tempo_at(join.enter)))
+        length = int(ticks_per_bar(now, resolution))
+        barline = leave - (leave - start) % length
+        following = leave if barline == leave else barline + length
+        changes.append((leave, before.tempo_at(max(join.leave - 1, 0)), join.bpm))
     wanted = {
         tick
         for tick, old, new in changes
@@ -185,11 +195,23 @@ def _bars_between(
     for tick in [tick for tick in signatures if tick > leave]:
         del signatures[tick]
     edges = [barline, *sorted(tick for tick in wanted if tick > barline), target]
-    if not signatures:
-        signatures[0] = now
+    if before is not None and edges[1] - barline == resolution and barline < leave:
+        # A's last bar is cut to one beat, which joins the bar before if nothing starts here.
+        moved = leave - join.leave
+        first, here = before.bar_from(before.first) + moved, barline - moved
+        old, new = before.tempo_at(max(here - 1, 0)), before.tempo_at(here)
+        room = barline - length >= max(start, first) and length <= 4 * resolution
+        if room and length % resolution == 0 and max(old / new, new / old) - 1 <= SMALL:
+            edges[0] = barline - length
     for first, end in zip(edges, edges[1:], strict=False):
-        for tick, value in fill_bars(first, end, now, leave, resolution):
-            if value != now or tick == 0:
+        cut = end <= leave  # What is left of A's last bar.
+        plain = plain_signature(Fraction(end - first), resolution) if cut else None
+        for tick, value in (
+            [(first, plain)]
+            if plain
+            else fill_bars(first, end, fitting, now or fitting, resolution, leave - first)
+        ):
+            if value != now:
                 signatures[tick] = value
             now = value
     if now != signature:

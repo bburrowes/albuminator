@@ -96,7 +96,8 @@ def test_lead_ins_can_be_kept(album: Path, make_song: SongMaker) -> None:
         make_song(number, np.concatenate([silence(2), music(6, number)]))
     analysis = analyze(album, Settings(keep_lead_ins=True))
     assert analysis.rows[1].cut == 0
-    assert analysis.seconds == pytest.approx(17, abs=0.3)  # With a second between them.
+    # With a second between them, and up to another for whole measures.
+    assert 16.9 <= analysis.seconds <= 18.1
 
 
 def test_unclear_start_is_not_cut_and_is_reviewed(album: Path, make_song: SongMaker) -> None:

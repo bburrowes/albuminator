@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import cached_property
+from itertools import product
 from typing import Any, Final
 
 import numpy as np
@@ -24,7 +25,8 @@ STEEP: Final = 0.25  # A tempo jump inside a bar that a person should look at.
 _STEP: Final = 0.005  # Seconds between the amounts of silence tried.
 _EXACT: Final = 2e-6  # Seconds a join may be off before its last beat is adjusted.
 _SILENCE_COST: Final = 0.5  # For each second more than needed, where any amount is fine.
-_ODD_BAR_COST: Final = 0.4  # For a stretch that is not whole bars of A's time signature.
+_ODD_BAR_COST: Final = 0.8  # For a stretch that is not whole bars of B's time signature.
+_LONE_BEAT_COST: Final = 1.5  # For a bar of a single beat.
 _SHORTEST: Final = 0.02  # Seconds. A shorter stretch cannot be given a tempo.
 
 Floats = np.ndarray[Any, np.dtype[np.float64]]
@@ -121,6 +123,22 @@ class Block:
     def signature_at(self, tick: int) -> str:
         """The time signature at a tick, as written."""
         return [value for start, value in self.chart.signatures if start <= tick][-1]
+
+    def opening_signature(self, bar: int) -> str:
+        """The time signature that a stretch before one of its barlines is best filled with.
+
+        That is the one the song starts with there. One that lasts a single bar, as a
+        pickup does, is passed over for the one after it.
+        """
+        res = self.chart.resolution
+        ahead = [(bar, self.signature_at(bar))]
+        ahead += [item for item in self.chart.signatures if item[0] > bar]
+        for i, (start, value) in enumerate(ahead[:3]):
+            length = ticks_per_bar(value, res)
+            lasts = i + 1 == len(ahead) or ahead[i + 1][0] - start >= 2 * length
+            if lasts and length >= 2 * res:
+                return value
+        return ahead[0][1] if ticks_per_bar(ahead[0][1], res) >= 2 * res else "4"
 
 
 @dataclass(frozen=True)
@@ -230,7 +248,15 @@ def _bar_cost(ticks: Fraction, resolution: int) -> float | None:
     """What it costs to start a bar some ticks into another, or ``None`` if it cannot be."""
     if ticks == 0:
         return 0.0
-    return 0.6 if ticks % resolution == 0 else None  # The bar is cut to a plain, shorter one.
+    if ticks % resolution:
+        return None
+    return _LONE_BEAT_COST if ticks == resolution else 0.6  # Cut to a plain, shorter bar.
+
+
+def _fill_cost(ticks: Floats, bar: int, resolution: int) -> Floats:
+    """What it costs to fill a stretch between barlines that may not be whole bars."""
+    lone = np.where(ticks == resolution, _LONE_BEAT_COST, _ODD_BAR_COST)
+    return np.where(ticks % bar == 0, 0.0, lone)
 
 
 def _grids(
@@ -253,7 +279,7 @@ def _grids(
     found.append((after, 0.0, 0.0, after != within))
     if after != within:  # A's last bar has half a beat, as 7/8 does: cut it to whole ones.
         found.append((within, 0.0, 2.5, False))
-    for offbeat, cost in ((0.5, 4.0), (0.25, 6.0), (0.75, 6.0)):
+    for offbeat, cost in ((0.5, 6.0), (0.25, 8.0), (0.75, 8.0)):
         if (offbeat * resolution).is_integer():
             part = (after + int(offbeat * resolution)) % resolution
             if part != within:
@@ -336,10 +362,11 @@ def _solve(
         # Ticks from the start of A's bar, and to its next barline.
         into = a.beats_into_bar(leave) * res if a else Fraction(0)
         ahead = a.bar_from(leave) - leave if a else 0
-        bar = int(ticks_per_bar(a.signature_at(leave), res)) if a else res
         for enter, enter_cost in entries:
             tempo_b = b.tempo_at(enter)
             until = b.bar_from(enter) - enter  # Ticks to B's barline.
+            length = ticks_per_bar(b.opening_signature(enter + until), res)
+            bar = int(length) if length % res == 0 else 4 * res
             low, high = min(tempo_a, tempo_b), max(tempo_a, tempo_b)
             gaps = b.time(enter) + shifts - begin
             allowed = gaps >= _SHORTEST
@@ -354,12 +381,16 @@ def _solve(
                 if leave_bar and not offbeat and (part + until) % res:
                     leave_bar = None  # A bar from here would not end on a beat.
                 enter_bar = _bar_cost(Fraction(until), res)
-                for guess in guesses:
+                # To the nearest beat, or to whole bars from A's next barline or from here.
+                grids = [(res, part)]
+                if beats is None and not offbeat:
+                    grids += [(bar, x - until) for x in {ahead, 0} if (x - until - part) % res == 0]
+                for guess, (step, rest) in product(guesses, grids):
                     if beats is not None:
                         wanted = np.full(len(shifts), beats * res)
                     else:
                         wanted = safe * guess / 60 * res
-                    ticks = (np.round((wanted - part) / res) * res + part).astype(np.int64)
+                    ticks = (np.round((wanted - rest) / step) * step + rest).astype(np.int64)
                     good = allowed & (ticks > 0)
                     if complete:
                         good &= ticks + until >= ahead
@@ -379,7 +410,6 @@ def _solve(
                             1 + 2 * shifts / beat,
                             np.where(shifts < 0, 1 - 0.3 * shifts, 0),
                         )
-                    cost += np.where((ticks + until - ahead) % max(bar, 1) == 0, 0, _ODD_BAR_COST)
                     cost += leave_cost + enter_cost + offbeat_cost
                     if beats is not None:  # As close to it as whole bars allow.
                         cost += 20 * np.abs(ticks / res - beats)
@@ -387,6 +417,10 @@ def _solve(
                     if a is None:
                         jump_a = np.zeros_like(jump_a)
                     cost += _jump_cost(jump_a, leave_bar) + _jump_cost(jump_b, enter_bar)
+                    # A's last bar stays whole, unless the tempo changes inside it.
+                    cut = (jump_a > SMALL) & (leave_bar is not None)
+                    between = ticks + until - np.where(cut, 0, ahead)
+                    cost += _fill_cost(between, bar, res)
                     cost = np.where(good, cost, np.inf)
                     i = int(cost.argmin())
                     if np.isfinite(cost[i]) and (best is None or cost[i] < best.cost):
@@ -447,49 +481,60 @@ def plain_signature(ticks: Fraction, resolution: int) -> str | None:
 
 
 def fill_bars(
-    start: int, end: int, signature: str, after: int, resolution: int
+    start: int, end: int, signature: str, before: str, resolution: int, played: int = 0
 ) -> list[tuple[int, str]]:
-    """Complete bars from one barline to another.
+    """Complete bars from one barline to another, most of them of one time signature.
 
-    Bars of ``signature`` come first. Beats left over become one plain bar, or, if there
-    is only one, join the bar before.
+    Beats left over go first, so that the rest runs on into what follows: as a bar or two
+    of the signature before, or as one plain bar. A single beat is never a bar of its own
+    if there is another to join.
 
     Args:
         start: The first barline.
         end: The last barline.
-        signature: The time signature before ``start``.
-        after: A bar that starts before this tick has notes, so it is not made longer.
+        signature: The time signature wanted.
+        before: The time signature before ``start``.
         resolution: Ticks per beat.
+        played: Ticks from ``start`` that have notes, so no barline is put there if
+            that can be avoided.
 
     Returns:
         Each time signature and its tick. The last lasts until ``end``.
 
-    >>> fill_bars(0, 1920, "4", 0, 192)
-    [(0, '4'), (1536, '2')]
-    >>> fill_bars(0, 1728, "4", 0, 192)  # One beat joins the bar before.
-    [(0, '4'), (768, '5')]
-    >>> fill_bars(0, 1536, "4", 0, 192), fill_bars(0, 960, "7 3", 0, 192)
+    >>> fill_bars(0, 1920, "4", "4", 192)  # Two beats and two bars.
+    [(0, '2'), (384, '4')]
+    >>> fill_bars(0, 1728, "4", "4", 192)  # One beat joins the bar after.
+    [(0, '5'), (960, '4')]
+    >>> fill_bars(0, 1344, "4", "3", 192), fill_bars(0, 1152, "4", "3", 192)
+    ([(0, '3'), (576, '4')], [(0, '3')])
+    >>> fill_bars(0, 1536, "4", "1", 192), fill_bars(0, 960, "7 3", "4", 192)
     ([(0, '4')], [(0, '5')])
     """
-    if end <= start:
+    total = end - start
+    if total <= 0:
         return []
-    bar = ticks_per_bar(signature, resolution)
-    whole = (end - start) % resolution == 0
-    if bar % resolution and whole and (end - start) % bar:
-        signature, bar = "4", Fraction(4 * resolution)
-    count = (end - start) // bar
-    left = end - start - count * bar
-    found = [(start, signature)] if count else []
-    if left:
-        last = start + count * bar
-        if left <= resolution and count and last - bar >= after and left + bar <= 5 * resolution:
-            last, left = last - bar, left + bar
-            if count == 1:
-                found = []
-        plain = plain_signature(left, resolution)
+    bar, old = ticks_per_bar(signature, resolution), ticks_per_bar(before, resolution)
+    if total % bar == 0:
+        return [(start, signature)]
+    if bar % resolution:  # Such as 7/8, which only suits whole bars of it.
+        return fill_bars(start, end, "4", before, resolution, played)
+    if len(before.split()) == 1 and old >= 2 * resolution:
+        for count in (1, 2):
+            if old * count <= total and (total - old * count) % bar == 0:
+                found = [(start, before), (start + int(old) * count, signature)]
+                return found if old * count < total else found[:1]
+    whole, left = divmod(total, bar)
+    if left < 2 * resolution and whole:
+        whole, left = whole - 1, left + bar
+    if left > 5 * resolution and bar != 4 * resolution:  # Too long for one bar.
+        found = fill_bars(start, start + int(left), "4", before, resolution)
+    else:
         # One without a signature is found by ``incomplete_bars``.
-        found.append((int(last), plain or str(max(round(left / resolution), 1))))
-    return found
+        plain = plain_signature(left, resolution) or str(max(round(left / resolution), 1))
+        found = [(start, plain)]
+        if whole and left < played:
+            return [(start, signature), (start + int(whole * bar), plain)]
+    return [*found, (start + int(left), signature)] if whole else found
 
 
 def incomplete_bars(signatures: Sequence[tuple[int, str]], resolution: int) -> list[int]:

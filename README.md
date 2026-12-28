@@ -42,7 +42,8 @@ uv run albuminator "D:/Artist - Album" --audio album.flac # find the songs in yo
   Longer silences at the end of a song are shortened.
 - **Measures**: a tempo change of more than 3% between songs lands on the first beat of a measure.
   If there is no room for that, a jump of more than 25% inside a measure is marked for review.
-  Every measure is complete: beats left over become a plain one, such as 2/4, which can shorten
+  The space between songs has the time signature that the next one starts with. Every measure is
+  complete: beats left over go first, as a plain one such as 2/4 or 5/4, which can shorten
   a song's last. Only a song that has to start off the beat gets a measure such as 5/8 before it.
   A song whose own chart has an incomplete measure is reported, because Moonscraper may not save
   the album until it is fixed.
